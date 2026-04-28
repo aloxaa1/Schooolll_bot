@@ -73,20 +73,27 @@ _user_cache = TTLCache(maxsize=5000, ttl=60)
 _settings_cache = TTLCache(maxsize=100, ttl=120)
 _lessons_cache = TTLCache(maxsize=2000, ttl=300)
 _all_users_cache = TTLCache(maxsize=1, ttl=30)  # scheduler calls every minute, cache 30s
+_class_users_cache = TTLCache(maxsize=2000, ttl=30)
+_classes_cache = TTLCache(maxsize=1, ttl=120)
+_subjects_cache = TTLCache(maxsize=2000, ttl=300)
 
 
 def invalidate_user_cache(tg_id: int):
     _user_cache.pop(tg_id, None)
+    _all_users_cache.pop("all", None)
+    _class_users_cache.clear()
 
 
 def invalidate_lessons_cache(class_code: str | None = None):
     if class_code is None:
         _lessons_cache.clear()
+        _subjects_cache.clear()
     else:
         norm = normalize_class_code(class_code)
         to_remove = [k for k in _lessons_cache if k[0] == norm]
         for k in to_remove:
             _lessons_cache.pop(k, None)
+        _subjects_cache.pop(norm, None)
 
 
 def invalidate_settings_cache():
@@ -384,7 +391,6 @@ def add_user(tg_id: int, full_name: str, role: str, lang: str,
                 (tg_id, full_name, role, lang, normalized_class_code, shift, trial_end, platform),
             )
     invalidate_user_cache(tg_id)
-    _all_users_cache.pop("all", None)
     return get_user(tg_id)
 
 
@@ -393,7 +399,6 @@ def delete_user(tg_id: int):
         with conn.cursor() as cursor:
             cursor.execute("DELETE FROM users WHERE tg_id = %s", (tg_id,))
     invalidate_user_cache(tg_id)
-    _all_users_cache.pop("all", None)
 
 
 def get_user(tg_id: int):
@@ -464,13 +469,17 @@ def get_all_users():
 
 def get_users_by_class(class_code: str):
     normalized_class_code = normalize_class_code(class_code)
+    if normalized_class_code in _class_users_cache:
+        return _class_users_cache[normalized_class_code]
     with pooled_connection() as conn:
         with conn.cursor() as cursor:
             cursor.execute(
                 f"SELECT * FROM users WHERE {_normalized_class_sql('class_code')} = %s",
                 (normalized_class_code,),
             )
-            return cursor.fetchall()
+            users = cursor.fetchall()
+            _class_users_cache[normalized_class_code] = users
+            return users
 
 
 def add_class(class_code: str, class_name: str, shift: int):
@@ -481,6 +490,7 @@ def add_class(class_code: str, class_name: str, shift: int):
                 "REPLACE INTO classes (class_code, class_name, shift) VALUES (%s, %s, %s)",
                 (normalized_class_code, class_name, shift),
             )
+    _classes_cache.pop("all", None)
 
 
 def get_class(class_code: str):
@@ -498,6 +508,9 @@ def get_class(class_code: str):
             return cursor.fetchone()
 
 def get_all_classes():
+    cached = _classes_cache.get("all")
+    if cached is not None:
+        return cached
     with pooled_connection() as conn:
         with conn.cursor() as cursor:
             cursor.execute("SELECT class_code FROM classes ORDER BY class_code ASC")
@@ -508,6 +521,7 @@ def get_all_classes():
                 if normalized and normalized not in seen:
                     seen.add(normalized)
                     classes.append(normalized)
+            _classes_cache["all"] = classes
             return classes
 
 
@@ -614,6 +628,8 @@ def get_all_subjects():
 
 def get_class_subjects(class_code: str):
     normalized_class_code = normalize_class_code(class_code)
+    if normalized_class_code in _subjects_cache:
+        return _subjects_cache[normalized_class_code]
     with pooled_connection() as conn:
         with conn.cursor() as cursor:
             cursor.execute(
@@ -629,6 +645,7 @@ def get_class_subjects(class_code: str):
             )
             subjects = [row["lesson_name"] for row in cursor.fetchall()]
             if subjects:
+                _subjects_cache[normalized_class_code] = subjects
                 return subjects
             cursor.execute(
                 f"""
@@ -641,7 +658,9 @@ def get_class_subjects(class_code: str):
                 """,
                 (normalized_class_code,),
             )
-            return [row["lesson_name"] for row in cursor.fetchall()]
+            subjects = [row["lesson_name"] for row in cursor.fetchall()]
+            _subjects_cache[normalized_class_code] = subjects
+            return subjects
 
 
 def update_user_lang(tg_id: int, lang: str):

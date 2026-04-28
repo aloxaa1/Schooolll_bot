@@ -25,9 +25,10 @@ from db import (
     init_db, add_user, get_user,
     get_all_users, get_users_by_class, get_lessons, get_all_classes,
     create_invite_code, validate_invite_code, use_invite_code, get_active_codes_by_creator,
-    get_setting, set_setting, delete_user, set_weekly_schedule,
+    get_setting, set_setting, delete_user,
     format_class, update_user_lang, get_bot_stats, get_full_backup,
-    get_user_setting, get_user_settings_bulk, set_user_setting, get_class_subjects,
+    get_user_settings_bulk, set_user_setting, get_class_subjects,
+    get_all_subjects, update_single_lesson, delete_single_lesson,
 )
 from schedule_config import get_shifts, get_now_almaty, get_weekday_almaty
 from translations import TEXTS, LESSON_TRANSLATIONS
@@ -130,14 +131,21 @@ warning_cache = TTLCache(maxsize=2000, ttl=2.0)
 # Fast user lookup cache (avoids DB hit on every message)
 _user_cache = TTLCache(maxsize=5000, ttl=30)
 
-def cached_get_user(tg_id: int):
-    """Get user with 30s TTL cache — used in anti-spam middleware."""
+async def db_call(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    return await asyncio.to_thread(func, *args, **kwargs)
+
+
+def forget_cached_user(tg_id: int) -> None:
+    _user_cache.pop(tg_id, None)
+
+
+async def cached_get_user(tg_id: int):
     if tg_id in _user_cache:
         return _user_cache[tg_id]
-    u = get_user(tg_id)
-    if u:
-        _user_cache[tg_id] = u
-    return u
+    user = await db_call(get_user, tg_id)
+    if user:
+        _user_cache[tg_id] = user
+    return user
 
 # Stores last notification message_id per user to delete before sending new one
 _last_notif = TTLCache(maxsize=20000, ttl=60 * 60 * 24 * 2)
@@ -167,7 +175,7 @@ class AntiSpamMiddleware(BaseMiddleware):
             # If they haven't been warned recently, warn them
             if user_id not in warning_cache:
                 warning_cache[user_id] = True
-                user = cached_get_user(user_id)
+                user = await cached_get_user(user_id)
                 lang = user["lang"] if user else "ru"
                 
                 if isinstance(event, Message):
@@ -261,15 +269,6 @@ def build_edit_schedule_lessons_keyboard(lesson_map: dict[int, str], lang: str) 
     return InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
 
-def get_edit_schedule_class_view(lang: str) -> tuple[str, InlineKeyboardMarkup]:
-    text = (
-        "Для какого класса вы хотите изменить расписание? (Выберите из списка)"
-        if lang == "ru"
-        else "Қай сыныптың кестесін өзгерткіңіз келеді? (Тізімнен таңдаңыз)"
-    )
-    return text, build_edit_schedule_class_keyboard(get_all_classes())
-
-
 def get_edit_schedule_day_view(class_code: str, lang: str) -> tuple[str, InlineKeyboardMarkup]:
     text = (
         f"Выбран класс: <b>{class_code}</b>\n\nВыберите день недели:"
@@ -279,9 +278,23 @@ def get_edit_schedule_day_view(class_code: str, lang: str) -> tuple[str, InlineK
     return text, build_edit_schedule_day_keyboard(lang)
 
 
-def get_edit_schedule_lessons_view(class_code: str, day_idx: int, lang: str) -> tuple[str, InlineKeyboardMarkup]:
+def get_edit_schedule_class_view_with_classes(lang: str, classes: list[str]) -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        "Для какого класса вы хотите изменить расписание? (Выберите из списка)"
+        if lang == "ru"
+        else "Қай сыныптың кестесін өзгерткіңіз келеді? (Тізімнен таңдаңыз)"
+    )
+    return text, build_edit_schedule_class_keyboard(classes)
+
+
+async def get_edit_schedule_lessons_view_async(
+    class_code: str,
+    day_idx: int,
+    lang: str,
+) -> tuple[str, InlineKeyboardMarkup]:
     days = DAY_NAMES_RU if lang == "ru" else DAY_NAMES_KK
-    lesson_map = {ls["lesson_num"]: ls["lesson_name"] for ls in get_lessons(class_code, day_idx)}
+    lessons = await db_call(get_lessons, class_code, day_idx)
+    lesson_map = {ls["lesson_num"]: ls["lesson_name"] for ls in lessons}
     text = (
         f"📆 <b>{days[day_idx]}</b> ({class_code})\nВыберите урок для изменения:"
         if lang == "ru"
@@ -329,12 +342,11 @@ def display_lesson_name(lesson_name: str, lang: str) -> str:
     return lesson_name
 
 
-def resolve_subject_query(class_code: str, query: str, lang: str) -> str | None:
+def resolve_subject_query_from_list(subjects: list[str], query: str, lang: str) -> str | None:
     normalized_query = normalize_subject_name(query)
     if not normalized_query:
         return None
 
-    subjects = get_class_subjects(class_code)
     exact_matches = []
     partial_matches = []
 
@@ -390,10 +402,14 @@ def build_subject_picker_keyboard(subjects: list[str], lang: str, page: int = 0)
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def build_subject_week_text(user: dict, subject_name: str) -> str:
+def build_subject_week_text(
+    user: dict,
+    subject_name: str,
+    bell_mode: str,
+    lessons_by_day: dict[int, list[dict]] | None = None,
+) -> str:
     lang = user.get("lang", "ru")
     class_code = user.get("class_code", "")
-    bell_mode = get_setting("bell_mode", "standard")
     day_names = DAY_NAMES_RU if lang == "ru" else DAY_NAMES_KK
     display_name = display_lesson_name(subject_name, lang)
 
@@ -405,7 +421,11 @@ def build_subject_week_text(user: dict, subject_name: str) -> str:
 
     total = 0
     for day_idx in range(6):
-        lessons = get_lessons(class_code, day_idx)
+        lessons = (
+            lessons_by_day[day_idx]
+            if lessons_by_day is not None
+            else get_lessons(class_code, day_idx)
+        )
         day_matches = [lesson for lesson in lessons if lesson["lesson_name"] == subject_name]
         if not day_matches:
             continue
@@ -528,7 +548,7 @@ async def set_bot_commands(b: Bot):
 @router.message(CommandStart())
 async def cmd_start(message: Message, command: CommandObject, state: FSMContext):
     await state.clear()
-    existing = get_user(message.from_user.id)
+    existing = await cached_get_user(message.from_user.id)
     if existing:
         lang = existing["lang"]
         msg = await message.answer(
@@ -558,7 +578,7 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
 
 @router.message(Command("menu"))
 async def cmd_menu(message: Message, state: FSMContext):
-    user = get_user(message.from_user.id)
+    user = await cached_get_user(message.from_user.id)
     if not user:
         await message.answer("Вы не зарегистрированы.\nВведите /start", reply_markup=ReplyKeyboardRemove())
         return
@@ -571,10 +591,11 @@ async def cmd_menu(message: Message, state: FSMContext):
 
 @router.message(Command("logout"))
 async def cmd_logout(message: Message, state: FSMContext):
-    user = get_user(message.from_user.id)
+    user = await cached_get_user(message.from_user.id)
     if user:
         lang = user["lang"]
-        delete_user(message.from_user.id)
+        await db_call(delete_user, message.from_user.id)
+        forget_cached_user(message.from_user.id)
         await state.clear()
         
         msg_ru = "🚪 Вы успешно вышли из аккаунта.\nВведите /start, чтобы зарегистрироваться заново."
@@ -588,7 +609,7 @@ async def cmd_logout(message: Message, state: FSMContext):
 
 @router.message(Command("update"))
 async def cmd_update(message: Message):
-    user = get_user(message.from_user.id)
+    user = await cached_get_user(message.from_user.id)
     if not user or (user["role"] != "zavuch" and message.from_user.id != ADMIN_ID):
         lang = user["lang"] if user else "ru"
         await message.answer(t("no_permission", lang), parse_mode=ParseMode.HTML)
@@ -655,10 +676,10 @@ async def cmd_admin(message: Message, state: FSMContext):
         # Invisible to non-admins
         return
 
-    user = get_user(message.from_user.id)
+    user = await cached_get_user(message.from_user.id)
     lang = user["lang"] if user else "ru"
     
-    stats = await asyncio.to_thread(get_bot_stats)
+    stats = await db_call(get_bot_stats)
     res = f"👑 <b>Панель Владельца</b> (SUPERUSER)\n\n"
     res += t("stats_users_total", lang).format(total=stats["total"])
     res += t("stats_roles", lang).format(
@@ -694,7 +715,7 @@ async def cmd_backup(message: Message, state: FSMContext):
     
     await message.answer("🔄 Подготовка резервной копии...")
     try:
-        data = await asyncio.to_thread(get_full_backup)
+        data = await db_call(get_full_backup)
         # Convert datetime objects to string for JSON serialization
         def default_serializer(obj):
             if hasattr(obj, 'isoformat'):
@@ -726,7 +747,7 @@ async def process_lang(callback: CallbackQuery, state: FSMContext):
     pending_code = data.get("pending_code")
 
     if pending_code:
-        code_data = validate_invite_code(pending_code)
+        code_data = await db_call(validate_invite_code, pending_code)
         if code_data:
             role = code_data["role"]
             await state.update_data(
@@ -768,7 +789,7 @@ async def process_invite_code(message: Message, state: FSMContext):
     lang = data["lang"]
     code_text = message.text.strip().upper()
 
-    code_data = validate_invite_code(code_text)
+    code_data = await db_call(validate_invite_code, code_text)
     if not code_data:
         await message.answer(t("invalid_code", lang), parse_mode=ParseMode.HTML)
         return
@@ -809,13 +830,14 @@ async def process_name(message: Message, state: FSMContext):
     # Consume the invite code now that registration is confirmed
     pending_code = data.get("pending_code")
     if pending_code:
-        consumed = use_invite_code(pending_code, message.from_user.id)
+        consumed = await db_call(use_invite_code, pending_code, message.from_user.id)
         if not consumed:
             await message.answer(t("invalid_code", lang), parse_mode=ParseMode.HTML)
             await state.clear()
             return
 
-    user = add_user(
+    user = await db_call(
+        add_user,
         tg_id=message.from_user.id,
         full_name=name,
         role=role,
@@ -846,9 +868,12 @@ def build_daily_schedule_keyboard(lang: str) -> InlineKeyboardMarkup:
     ])
 
 
-def build_daily_schedule_view(user: dict) -> tuple[str, InlineKeyboardMarkup, bool]:
+def build_daily_schedule_view(
+    user: dict,
+    bell_mode: str,
+    lessons_by_day: dict[int, list[dict]] | None = None,
+) -> tuple[str, InlineKeyboardMarkup, bool]:
     lang = user["lang"]
-    bell_mode = get_setting("bell_mode", "standard")
     weekday = get_weekday_almaty()
     now_time = get_now_almaty()
     now_minutes = hhmm_to_minutes(now_time)
@@ -866,7 +891,11 @@ def build_daily_schedule_view(user: dict) -> tuple[str, InlineKeyboardMarkup, bo
         for times in shift_data_today.values():
             if times["end"] > last_end:
                 last_end = times["end"]
-        lessons_today = get_lessons(user.get("class_code", ""), weekday)
+        lessons_today = (
+            lessons_by_day[weekday]
+            if lessons_by_day is not None and weekday in lessons_by_day
+            else get_lessons(user.get("class_code", ""), weekday)
+        )
         all_done = (not lessons_today) or (now_minutes is not None and hhmm_to_minutes(last_end) is not None and now_minutes >= hhmm_to_minutes(last_end))
         if all_done:
             if weekday >= 5:  # Суббота → Понедельник
@@ -877,7 +906,11 @@ def build_daily_schedule_view(user: dict) -> tuple[str, InlineKeyboardMarkup, bo
 
     day_names = DAY_NAMES_RU if lang == "ru" else DAY_NAMES_KK
     day_name = day_names[show_day]
-    lessons = get_lessons(user.get("class_code", ""), show_day)
+    lessons = (
+        lessons_by_day[show_day]
+        if lessons_by_day is not None and show_day in lessons_by_day
+        else get_lessons(user.get("class_code", ""), show_day)
+    )
     shifts = get_shifts(bell_mode, show_day)
     shift_data = shifts.get(user["shift"], {})
     kb = build_daily_schedule_keyboard(lang)
@@ -936,11 +969,24 @@ def build_daily_schedule_view(user: dict) -> tuple[str, InlineKeyboardMarkup, bo
 @router.callback_query(F.data.in_({"main_menu_schedule", "main_menu_schedule_refresh"}))
 async def cmd_schedule(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user:
         await callback.answer("Not registered", show_alert=True)
         return
-    text, kb, should_live_refresh = build_daily_schedule_view(user)
+    weekday = get_weekday_almaty()
+    class_code = user.get("class_code", "")
+    days_to_load = {0 if weekday >= 6 else weekday}
+    if weekday < 5:
+        days_to_load.add(weekday + 1)
+    elif weekday == 5:
+        days_to_load.add(0)
+    lessons_by_day = await asyncio.gather(*[
+        db_call(get_lessons, class_code, day_idx)
+        for day_idx in sorted(days_to_load)
+    ])
+    lessons_lookup = dict(zip(sorted(days_to_load), lessons_by_day))
+    bell_mode = await db_call(get_setting, "bell_mode", "standard")
+    text, kb, should_live_refresh = build_daily_schedule_view(user, bell_mode, lessons_lookup)
     await callback.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
     uid = callback.from_user.id
@@ -958,26 +1004,32 @@ async def cmd_schedule(callback: CallbackQuery, state: FSMContext):
 @router.message(Command("subject"))
 async def cmd_subject(message: Message, state: FSMContext, command: CommandObject):
     await state.clear()
-    user = get_user(message.from_user.id)
+    user = await cached_get_user(message.from_user.id)
     if not user:
         await message.answer(t("not_registered", "ru"))
         return
 
     lang = user.get("lang", "ru")
     class_code = user.get("class_code", "")
-    subjects = get_class_subjects(class_code)
+    subjects = await db_call(get_class_subjects, class_code)
     if not subjects:
         await message.answer(t("subject_list_empty", lang), parse_mode=ParseMode.HTML)
         return
 
     query = (command.args or "").strip() if command else ""
     if query:
-        subject_name = resolve_subject_query(class_code, query, lang)
+        subject_name = resolve_subject_query_from_list(subjects, query, lang)
         if not subject_name:
             await message.answer(t("subject_not_found", lang).format(query=query), parse_mode=ParseMode.HTML)
             return
+        lessons_list = await asyncio.gather(*[
+            db_call(get_lessons, class_code, day_idx)
+            for day_idx in range(6)
+        ])
+        lessons_lookup = dict(zip(range(6), lessons_list))
+        bell_mode = await db_call(get_setting, "bell_mode", "standard")
         await message.answer(
-            build_subject_week_text(user, subject_name),
+            build_subject_week_text(user, subject_name, bell_mode, lessons_lookup),
             parse_mode=ParseMode.HTML,
             reply_markup=build_subject_week_keyboard(lang),
         )
@@ -993,13 +1045,13 @@ async def cmd_subject(message: Message, state: FSMContext, command: CommandObjec
 
 @router.callback_query(F.data == "main_menu_schedule_subjects")
 async def schedule_subjects(callback: CallbackQuery, state: FSMContext):
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user:
         await callback.answer("Not registered", show_alert=True)
         return
 
     lang = user.get("lang", "ru")
-    subjects = get_class_subjects(user.get("class_code", ""))
+    subjects = await db_call(get_class_subjects, user.get("class_code", ""))
     if not subjects:
         await callback.message.edit_text(
             t("subject_list_empty", lang),
@@ -1021,13 +1073,15 @@ async def schedule_subjects(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("subject_page_"))
 async def schedule_subjects_page(callback: CallbackQuery, state: FSMContext):
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user:
         await callback.answer("Not registered", show_alert=True)
         return
 
     data = await state.get_data()
-    subjects = data.get("subject_search_list") or get_class_subjects(user.get("class_code", ""))
+    subjects = data.get("subject_search_list")
+    if not subjects:
+        subjects = await db_call(get_class_subjects, user.get("class_code", ""))
     if not subjects:
         await callback.answer(t("subject_list_empty", user.get("lang", "ru")), show_alert=True)
         return
@@ -1044,21 +1098,30 @@ async def schedule_subjects_page(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("subject_pick_"))
 async def schedule_subject_pick(callback: CallbackQuery, state: FSMContext):
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user:
         await callback.answer("Not registered", show_alert=True)
         return
 
     data = await state.get_data()
-    subjects = data.get("subject_search_list") or get_class_subjects(user.get("class_code", ""))
+    subjects = data.get("subject_search_list")
+    if not subjects:
+        subjects = await db_call(get_class_subjects, user.get("class_code", ""))
     idx = int(callback.data.rsplit("_", 1)[1])
     if idx < 0 or idx >= len(subjects):
         await callback.answer("Invalid subject", show_alert=True)
         return
 
     lang = user.get("lang", "ru")
+    class_code = user.get("class_code", "")
+    lessons_list = await asyncio.gather(*[
+        db_call(get_lessons, class_code, day_idx)
+        for day_idx in range(6)
+    ])
+    lessons_lookup = dict(zip(range(6), lessons_list))
+    bell_mode = await db_call(get_setting, "bell_mode", "standard")
     await callback.message.edit_text(
-        build_subject_week_text(user, subjects[idx]),
+        build_subject_week_text(user, subjects[idx], bell_mode, lessons_lookup),
         parse_mode=ParseMode.HTML,
         reply_markup=build_subject_week_keyboard(lang),
     )
@@ -1073,7 +1136,7 @@ async def schedule_subject_pick(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "main_menu_profile")
 async def cmd_profile(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user:
         await callback.answer("Not registered", show_alert=True)
         return
@@ -1098,7 +1161,7 @@ async def cmd_profile(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "main_menu_settings")
 async def cmd_settings(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user:
         await callback.answer("Not registered", show_alert=True)
         return
@@ -1112,7 +1175,7 @@ async def cmd_settings(callback: CallbackQuery, state: FSMContext):
     ]
     
     if is_admin_actor(user=user) or user.get("role") == "zavuch":
-        agg_warn = get_setting("aggressive_warning", "off")
+        agg_warn = await db_call(get_setting, "aggressive_warning", "off")
         agg_warn_text = t("setting_aggressive_warn_on", lang) if agg_warn == "on" else t("setting_aggressive_warn_off", lang)
         kb_rows.append([InlineKeyboardButton(text=agg_warn_text, callback_data="toggle_agg_warn")])
 
@@ -1131,16 +1194,16 @@ async def cmd_settings(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "toggle_agg_warn")
 async def toggle_agg_warn_callback(callback: CallbackQuery):
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user:
         return
     if not is_admin_actor(user=user) and user.get("role") != "zavuch":
         await callback.answer("Нет прав", show_alert=True)
         return
         
-    current = get_setting("aggressive_warning", "off")
+    current = await db_call(get_setting, "aggressive_warning", "off")
     new_val = "on" if current == "off" else "off"
-    set_setting("aggressive_warning", new_val)
+    await db_call(set_setting, "aggressive_warning", new_val)
     
     await callback.answer(t("aggressive_warn_toggled", user["lang"]))
     
@@ -1174,12 +1237,13 @@ async def toggle_agg_warn_callback(callback: CallbackQuery):
 @router.callback_query(F.data.in_({"set_lang_ru", "set_lang_kk"}))
 async def process_change_lang(callback: CallbackQuery):
     new_lang = callback.data.split("_")[-1]
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user:
         await callback.answer()
         return
-    update_user_lang(callback.from_user.id, new_lang)
+    await db_call(update_user_lang, callback.from_user.id, new_lang)
     user["lang"] = new_lang
+    forget_cached_user(callback.from_user.id)
     await callback.message.edit_text(
         t("lang_changed", new_lang),
         parse_mode=ParseMode.HTML,
@@ -1210,19 +1274,22 @@ def _normalize_warning_offset(value: str | None) -> int:
     return parsed if parsed in WARNING_OFFSET_OPTIONS else DEFAULT_WARNING_OFFSET
 
 
-def _build_notif_kb(tg_id: int, lang: str) -> InlineKeyboardMarkup:
-    """Build notification settings keyboard with toggles and warning offset."""
-    settings = get_user_settings_bulk(
-        [tg_id],
-        [
-            "notif_start",
-            "notif_end",
-            "notif_warning",
-            "notif_warning_offset",
-            "notif_evening_tomorrow",
-        ],
-    ).get(tg_id, {})
-
+def _build_notif_kb(
+    tg_id: int,
+    lang: str,
+    settings: dict[str, str] | None = None,
+) -> InlineKeyboardMarkup:
+    if settings is None:
+        settings = get_user_settings_bulk(
+            [tg_id],
+            [
+                "notif_start",
+                "notif_end",
+                "notif_warning",
+                "notif_warning_offset",
+                "notif_evening_tomorrow",
+            ],
+        ).get(tg_id, {})
     warning_offset = _normalize_warning_offset(settings.get("notif_warning_offset"))
     kb_rows = []
 
@@ -1258,19 +1325,30 @@ def _build_notif_kb(tg_id: int, lang: str) -> InlineKeyboardMarkup:
 
 @router.callback_query(F.data == "notif_settings")
 async def notif_settings(callback: CallbackQuery):
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user:
         await callback.answer("Not registered", show_alert=True)
         return
     lang = user["lang"]
-    kb = _build_notif_kb(callback.from_user.id, lang)
+    settings = (await db_call(
+        get_user_settings_bulk,
+        [callback.from_user.id],
+        [
+            "notif_start",
+            "notif_end",
+            "notif_warning",
+            "notif_warning_offset",
+            "notif_evening_tomorrow",
+        ],
+    )).get(callback.from_user.id, {})
+    kb = _build_notif_kb(callback.from_user.id, lang, settings)
     await callback.message.edit_text(t("notif_settings_title", lang), parse_mode=ParseMode.HTML, reply_markup=kb)
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("toggle_notif_"))
 async def toggle_notif(callback: CallbackQuery):
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user:
         return
     lang = user["lang"]
@@ -1278,18 +1356,30 @@ async def toggle_notif(callback: CallbackQuery):
     if key not in TOGGLE_NOTIF_KEYS:
         await callback.answer("Invalid option", show_alert=False)
         return
+    settings = (await db_call(
+        get_user_settings_bulk,
+        [callback.from_user.id],
+        [
+            "notif_start",
+            "notif_end",
+            "notif_warning",
+            "notif_warning_offset",
+            "notif_evening_tomorrow",
+        ],
+    )).get(callback.from_user.id, {})
     default_val = "off" if key == "notif_evening_tomorrow" else "on"
-    current = get_user_setting(callback.from_user.id, key, default_val)
+    current = settings.get(key, default_val)
     new_val = "off" if current == "on" else "on"
-    set_user_setting(callback.from_user.id, key, new_val)
-    kb = _build_notif_kb(callback.from_user.id, lang)
+    await db_call(set_user_setting, callback.from_user.id, key, new_val)
+    settings[key] = new_val
+    kb = _build_notif_kb(callback.from_user.id, lang, settings)
     await callback.message.edit_reply_markup(reply_markup=kb)
     await callback.answer(t("notif_updated", lang))
 
 
 @router.callback_query(F.data.startswith("set_warn_offset_"))
 async def set_warning_offset(callback: CallbackQuery):
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user:
         return
     lang = user["lang"]
@@ -1299,8 +1389,20 @@ async def set_warning_offset(callback: CallbackQuery):
         await callback.answer("Invalid value", show_alert=False)
         return
 
-    set_user_setting(callback.from_user.id, "notif_warning_offset", str(offset))
-    kb = _build_notif_kb(callback.from_user.id, lang)
+    settings = (await db_call(
+        get_user_settings_bulk,
+        [callback.from_user.id],
+        [
+            "notif_start",
+            "notif_end",
+            "notif_warning",
+            "notif_warning_offset",
+            "notif_evening_tomorrow",
+        ],
+    )).get(callback.from_user.id, {})
+    await db_call(set_user_setting, callback.from_user.id, "notif_warning_offset", str(offset))
+    settings["notif_warning_offset"] = str(offset)
+    kb = _build_notif_kb(callback.from_user.id, lang, settings)
     await callback.message.edit_reply_markup(reply_markup=kb)
     await callback.answer(t("notif_updated", lang))
 
@@ -1313,20 +1415,24 @@ async def set_warning_offset(callback: CallbackQuery):
 @router.callback_query(F.data.in_({"main_menu_schedule_week", "main_menu_schedule_week_refresh"}))
 async def schedule_week(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user:
         await callback.answer("Not registered", show_alert=True)
         return
     lang = user["lang"]
     class_code = user.get("class_code", "")
     day_names = DAY_NAMES_RU if lang == "ru" else DAY_NAMES_KK
-    bell_mode = get_setting("bell_mode", "standard")
+    bell_mode = await db_call(get_setting, "bell_mode", "standard")
     now_minutes = hhmm_to_minutes(get_now_almaty())
     weekday = get_weekday_almaty()
 
     lines = [t("schedule_week_title", lang)]
+    week_lessons = await asyncio.gather(*[
+        db_call(get_lessons, class_code, day_idx)
+        for day_idx in range(6)
+    ])
     for day_idx in range(6):  # Mon-Sat
-        day_lessons = get_lessons(class_code, day_idx)
+        day_lessons = week_lessons[day_idx]
         shifts = get_shifts(bell_mode, day_idx)
         shift_data = shifts.get(user["shift"], {})
         lines.append(f"\n📆 <b>{day_names[day_idx]}</b>")
@@ -1385,7 +1491,7 @@ async def schedule_week(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "main_menu_timer")
 async def lesson_timer(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user:
         await callback.answer("Not registered", show_alert=True)
         return
@@ -1400,13 +1506,14 @@ async def lesson_timer(callback: CallbackQuery, state: FSMContext):
         await callback.answer()
         return
 
-    bell_mode = get_setting("bell_mode", "standard")
+    bell_mode = await db_call(get_setting, "bell_mode", "standard")
     shifts = get_shifts(bell_mode, weekday)
     shift_data = shifts.get(user["shift"], {})
     now_time = get_now_almaty()
     class_code = user.get("class_code", "")
 
-    lessons_map = {l["lesson_num"]: l["lesson_name"] for l in get_lessons(class_code, weekday)}
+    lessons = await db_call(get_lessons, class_code, weekday)
+    lessons_map = {l["lesson_num"]: l["lesson_name"] for l in lessons}
     if lang == "ru":
         lessons_map = {k: LESSON_TRANSLATIONS.get(v, v) for k, v in lessons_map.items()}
 
@@ -1465,7 +1572,7 @@ async def lesson_timer(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "main_menu_help")
 async def cmd_help(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user:
         await callback.message.edit_text("Введите /start для регистрации.")
         await callback.answer()
@@ -1482,13 +1589,13 @@ async def cmd_help(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "main_menu_bell_mode")
 async def btn_bell_mode(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user or (user["role"] != "zavuch" and callback.from_user.id != ADMIN_ID):
         lang = user["lang"] if user else "ru"
         await callback.answer(t("no_permission", lang), show_alert=True)
         return
     lang = user["lang"]
-    current_mode = get_setting("bell_mode", "standard")
+    current_mode = await db_call(get_setting, "bell_mode", "standard")
     current_label = t(BELL_MODE_LABEL.get(current_mode, "bell_standard"), lang)
     kb_rows = [
         [InlineKeyboardButton(
@@ -1515,13 +1622,13 @@ async def btn_bell_mode(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.in_({"bell_set_standard", "bell_set_short", "bell_set_custom"}))
 async def process_bell_mode(callback: CallbackQuery):
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user or (user["role"] != "zavuch" and callback.from_user.id != ADMIN_ID):
         await callback.answer()
         return
     lang = user["lang"]
     new_mode = callback.data.replace("bell_set_", "")
-    set_setting("bell_mode", new_mode)
+    await db_call(set_setting, "bell_mode", new_mode)
     mode_label = t(BELL_MODE_LABEL[new_mode], lang)
     await callback.message.edit_text(
         t("bell_mode_changed", lang).format(mode=mode_label),
@@ -1533,14 +1640,14 @@ async def process_bell_mode(callback: CallbackQuery):
 @router.callback_query(F.data == "main_menu_stats")
 async def btn_stats(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user or (user["role"] != "zavuch" and callback.from_user.id != ADMIN_ID):
         lang = user["lang"] if user else "ru"
         await callback.answer(t("no_permission", lang), show_alert=True)
         return
 
     lang = user["lang"]
-    stats = await asyncio.to_thread(get_bot_stats)
+    stats = await db_call(get_bot_stats)
     
     res = t("stats_title", lang)
     res += t("stats_users_total", lang).format(total=stats["total"])
@@ -1570,12 +1677,13 @@ async def btn_stats(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "main_menu_edit_schedule")
 async def btn_edit_schedule_inline(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user or (user["role"] != "zavuch" and callback.from_user.id != ADMIN_ID):
         lang = user["lang"] if user else "ru"
         await callback.answer(t("no_permission", lang), show_alert=True)
         return
-    text, kb = get_edit_schedule_class_view(user["lang"])
+    classes = await db_call(get_all_classes)
+    text, kb = get_edit_schedule_class_view_with_classes(user["lang"], classes)
     await state.update_data(main_msg_id=callback.message.message_id)
     await state.set_state(EditScheduleInline.choosing_class)
     await callback.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
@@ -1583,7 +1691,7 @@ async def btn_edit_schedule_inline(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(StateFilter(EditScheduleInline.choosing_class), F.data.startswith("es_class_"))
 async def edit_schedule_inline_select_class(callback: CallbackQuery, state: FSMContext):
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     lang = user["lang"] if user else "ru"
     class_code = callback.data.removeprefix("es_class_").strip()
     await state.update_data(edit_class=class_code)
@@ -1602,9 +1710,9 @@ async def edit_schedule_inline_select_day(callback: CallbackQuery, state: FSMCon
         await callback.answer("Ошибка: Класс не выбран.", show_alert=True)
         return
         
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     lang = user["lang"] if user else "ru"
-    text, kb = get_edit_schedule_lessons_view(class_code, day_idx, lang)
+    text, kb = await get_edit_schedule_lessons_view_async(class_code, day_idx, lang)
     await callback.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
     await callback.answer()
 
@@ -1615,7 +1723,7 @@ async def edit_schedule_inline_back_day(callback: CallbackQuery, state: FSMConte
     if not class_code:
         await callback.answer("Ошибка. Сначала выберите класс.", show_alert=True)
         return
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     lang = user["lang"] if user else "ru"
     text, kb = get_edit_schedule_day_view(class_code, lang)
     await callback.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
@@ -1623,9 +1731,10 @@ async def edit_schedule_inline_back_day(callback: CallbackQuery, state: FSMConte
 
 @router.callback_query(F.data == "es_back_class")
 async def edit_schedule_inline_back_class(callback: CallbackQuery, state: FSMContext):
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     lang = user["lang"] if user else "ru"
-    text, kb = get_edit_schedule_class_view(lang)
+    classes = await db_call(get_all_classes)
+    text, kb = get_edit_schedule_class_view_with_classes(lang, classes)
     await state.set_state(EditScheduleInline.choosing_class)
     await callback.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
     await callback.answer()
@@ -1640,8 +1749,7 @@ async def edit_schedule_inline_select_lesson(callback: CallbackQuery, state: FSM
     lesson_num = int(callback.data.split("_")[2])
     await state.update_data(edit_lesson_num=lesson_num)
     
-    from db import get_all_subjects
-    subjects = get_all_subjects()
+    subjects = await db_call(get_all_subjects)
     await state.update_data(subject_list=subjects)
     
     kb_rows = []
@@ -1670,12 +1778,12 @@ async def edit_schedule_inline_back_les(callback: CallbackQuery, state: FSMConte
     day_idx = data.get("edit_day_idx")
     if day_idx is not None:
         class_code = data.get("edit_class")
-        user = get_user(callback.from_user.id)
+        user = await cached_get_user(callback.from_user.id)
         lang = user["lang"] if user else "ru"
         if not class_code:
             await callback.answer("Ошибка. Начните сначала.", show_alert=True)
             return
-        text, kb = get_edit_schedule_lessons_view(class_code, day_idx, lang)
+        text, kb = await get_edit_schedule_lessons_view_async(class_code, day_idx, lang)
         await callback.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
         await callback.answer()
     else:
@@ -1695,13 +1803,12 @@ async def edit_schedule_inline_set_subject(callback: CallbackQuery, state: FSMCo
     day_idx = data["edit_day_idx"]
     lesson_num = data["edit_lesson_num"]
     
-    from db import update_single_lesson
-    update_single_lesson(class_code, day_idx, lesson_num, subj_name)
+    await db_call(update_single_lesson, class_code, day_idx, lesson_num, subj_name)
     
     await callback.answer(f"✅ Сохранено: {subj_name}")
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     lang = user["lang"] if user else "ru"
-    text, kb = get_edit_schedule_lessons_view(class_code, day_idx, lang)
+    text, kb = await get_edit_schedule_lessons_view_async(class_code, day_idx, lang)
     await callback.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
 
 @router.callback_query(F.data == "es_clear")
@@ -1711,18 +1818,17 @@ async def edit_schedule_inline_clear(callback: CallbackQuery, state: FSMContext)
     day_idx = data["edit_day_idx"]
     lesson_num = data["edit_lesson_num"]
     
-    from db import delete_single_lesson
-    delete_single_lesson(class_code, day_idx, lesson_num)
+    await db_call(delete_single_lesson, class_code, day_idx, lesson_num)
     
     await callback.answer("🗑 Урок удалён (пусто)")
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     lang = user["lang"] if user else "ru"
-    text, kb = get_edit_schedule_lessons_view(class_code, day_idx, lang)
+    text, kb = await get_edit_schedule_lessons_view_async(class_code, day_idx, lang)
     await callback.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
 
 @router.callback_query(F.data == "es_manual")
 async def edit_schedule_inline_manual(callback: CallbackQuery, state: FSMContext):
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     lang = user["lang"] if user else "ru"
     await state.set_state(EditScheduleInline.entering_custom_subject)
     await state.update_data(main_msg_id=callback.message.message_id)
@@ -1747,7 +1853,7 @@ async def edit_schedule_inline_manual_text(message: Message, state: FSMContext):
         await state.clear()
         return
     
-    user = get_user(message.from_user.id)
+    user = await cached_get_user(message.from_user.id)
     lang = user["lang"] if user else "ru"
     
     if subj_name.lower() in ("отмена", "cancel", "болдырмау"):
@@ -1756,7 +1862,7 @@ async def edit_schedule_inline_manual_text(message: Message, state: FSMContext):
             await message.delete()
             main_msg_id = data.get("main_msg_id")
             if main_msg_id:
-                text, kb = get_edit_schedule_lessons_view(class_code, day_idx, lang)
+                text, kb = await get_edit_schedule_lessons_view_async(class_code, day_idx, lang)
                 await bot.edit_message_text(
                     chat_id=message.from_user.id,
                     message_id=main_msg_id,
@@ -1768,8 +1874,7 @@ async def edit_schedule_inline_manual_text(message: Message, state: FSMContext):
             pass
         return
         
-    from db import update_single_lesson
-    update_single_lesson(class_code, day_idx, lesson_num, subj_name)
+    await db_call(update_single_lesson, class_code, day_idx, lesson_num, subj_name)
     
     try:
         await message.delete()
@@ -1780,7 +1885,7 @@ async def edit_schedule_inline_manual_text(message: Message, state: FSMContext):
     
     try:
         main_msg_id = data.get("main_msg_id")
-        text_content, kb = get_edit_schedule_lessons_view(class_code, day_idx, lang)
+        text_content, kb = await get_edit_schedule_lessons_view_async(class_code, day_idx, lang)
         if main_msg_id:
             await bot.edit_message_text(
                 chat_id=message.from_user.id,
@@ -1804,7 +1909,7 @@ async def edit_schedule_inline_manual_text(message: Message, state: FSMContext):
 @router.callback_query(F.data == "main_menu_gen_teacher_code")
 async def btn_gen_teacher_code(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user or (user["role"] != "zavuch" and callback.from_user.id != ADMIN_ID):
         lang = user["lang"] if user else "ru"
         await callback.answer(t("no_permission", lang), show_alert=True)
@@ -1820,14 +1925,15 @@ async def btn_gen_teacher_code(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "main_menu_gen_student_code")
 async def btn_gen_student_code(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not has_any_role(user, "zavuch", "teacher"):
         lang = user["lang"] if user else "ru"
         await callback.answer(t("no_permission", lang), show_alert=True)
         return
     lang = user["lang"]
     if user["role"] == "teacher" and user.get("class_code") and not is_admin_actor(user=user):
-        code = create_invite_code(
+        code = await db_call(
+            create_invite_code,
             role="student",
             class_code=user["class_code"],
             shift=user["shift"],
@@ -1860,7 +1966,7 @@ async def btn_gen_student_code(callback: CallbackQuery, state: FSMContext):
 async def gen_code_class(message: Message, state: FSMContext):
     if not message.text:
         return
-    user = get_user(message.from_user.id)
+    user = await cached_get_user(message.from_user.id)
     lang = user["lang"] if user else "ru"
     class_code = message.text.strip().upper()
     await state.update_data(gen_class_code=class_code)
@@ -1894,14 +2000,15 @@ async def gen_code_class(message: Message, state: FSMContext):
 @router.callback_query(GenCode.choosing_shift, F.data.in_({"gen_shift_1", "gen_shift_2"}))
 async def gen_code_shift(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     lang = user["lang"] if user else "ru"
     shift = int(callback.data.split("_")[-1])
     gen_role = data["gen_role"]
     gen_reusable = data.get("gen_reusable", False)
     class_code = data["gen_class_code"]
 
-    code = create_invite_code(
+    code = await db_call(
+        create_invite_code,
         role=gen_role,
         class_code=class_code,
         shift=shift,
@@ -1934,13 +2041,13 @@ async def gen_code_shift(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "main_menu_my_codes")
 async def btn_my_codes(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user or (user["role"] not in ("teacher", "zavuch") and callback.from_user.id != ADMIN_ID):
         lang = user["lang"] if user else "ru"
         await callback.answer(t("no_permission", lang), show_alert=True)
         return
     lang = user["lang"]
-    codes = get_active_codes_by_creator(callback.from_user.id)
+    codes = await db_call(get_active_codes_by_creator, callback.from_user.id)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu_profile")]])
     if not codes:
         await callback.message.edit_text(t("no_codes", lang), parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -1967,7 +2074,7 @@ async def btn_my_codes(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "main_menu_send_all")
 async def btn_send_all(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user or (user["role"] != "zavuch" and callback.from_user.id != ADMIN_ID):
         lang = user["lang"] if user else "ru"
         await callback.answer(t("no_permission", lang), show_alert=True)
@@ -1982,9 +2089,9 @@ async def btn_send_all(callback: CallbackQuery, state: FSMContext):
 async def broadcast_all_confirm(message: Message, state: FSMContext):
     if not message.text:
         return
-    user = get_user(message.from_user.id)
+    user = await cached_get_user(message.from_user.id)
     lang = user["lang"] if user else "ru"
-    all_users = await asyncio.to_thread(get_all_users)
+    all_users = await db_call(get_all_users)
     preview = message.text[:200] + ("..." if len(message.text) > 200 else "")
     sender_username = f"@{message.from_user.username}" if message.from_user.username else user["full_name"]
     await state.update_data(
@@ -2019,7 +2126,7 @@ async def broadcast_all_confirm(message: Message, state: FSMContext):
 
 @router.callback_query(F.data == "main_menu_send_class")
 async def btn_send_class_teacher(callback: CallbackQuery, state: FSMContext):
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not has_any_role(user, "teacher"):
         lang = user["lang"] if user else "ru"
         await callback.answer(t("no_permission", lang), show_alert=True)
@@ -2037,14 +2144,14 @@ async def btn_send_class_teacher(callback: CallbackQuery, state: FSMContext):
 async def broadcast_class_confirm(message: Message, state: FSMContext):
     if not message.text:
         return
-    user = get_user(message.from_user.id)
+    user = await cached_get_user(message.from_user.id)
     lang = user["lang"] if user else "ru"
     if not user or not user["class_code"]:
         await message.answer(t("no_permission", lang), parse_mode=ParseMode.HTML)
         await state.clear()
         return
     class_code = user["class_code"]
-    class_users = get_users_by_class(class_code)
+    class_users = await db_call(get_users_by_class, class_code)
     preview = message.text[:200] + ("..." if len(message.text) > 200 else "")
     sender_username = f"@{message.from_user.username}" if message.from_user.username else user["full_name"]
     await state.update_data(
@@ -2084,21 +2191,22 @@ async def broadcast_class_confirm(message: Message, state: FSMContext):
 @router.callback_query(F.data == "main_menu_send_class_zavuch")
 async def btn_send_class_zavuch(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     if not user or (user["role"] != "zavuch" and callback.from_user.id != ADMIN_ID):
         lang = user["lang"] if user else "ru"
         await callback.answer(t("no_permission", lang), show_alert=True)
         return
     lang = user["lang"]
     await state.update_data(main_msg_id=callback.message.message_id)
-    kb = build_broadcast_class_keyboard(get_all_classes(), lang)
+    classes = await db_call(get_all_classes)
+    kb = build_broadcast_class_keyboard(classes, lang)
     await callback.message.edit_text(t("send_class_ask", lang), parse_mode=ParseMode.HTML, reply_markup=kb)
     await state.set_state(Broadcast.waiting_class_code_zavuch)
     await callback.answer()
 
 @router.callback_query(Broadcast.waiting_class_code_zavuch, F.data.startswith("bc_class_"))
 async def broadcast_zavuch_select_class(callback: CallbackQuery, state: FSMContext):
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     lang = user["lang"] if user else "ru"
     class_code = callback.data.removeprefix("bc_class_")
     await state.update_data(broadcast_class=class_code, broadcast_sender_name=user["full_name"])
@@ -2125,7 +2233,7 @@ async def broadcast_zavuch_select_class(callback: CallbackQuery, state: FSMConte
 
 @router.message(Broadcast.waiting_class_code_zavuch)
 async def broadcast_zavuch_class_code_hint(message: Message, state: FSMContext):
-    user = get_user(message.from_user.id)
+    user = await cached_get_user(message.from_user.id)
     lang = user["lang"] if user else "ru"
     await message.answer(
         "Выберите класс кнопкой выше." if lang == "ru" else "Сыныпты жоғарыдағы батырмамен таңдаңыз.",
@@ -2135,9 +2243,10 @@ async def broadcast_zavuch_class_code_hint(message: Message, state: FSMContext):
 
 @router.callback_query(Broadcast.waiting_text_class_zavuch, F.data == "bc_back_classes")
 async def broadcast_zavuch_back_to_classes(callback: CallbackQuery, state: FSMContext):
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     lang = user["lang"] if user else "ru"
-    kb = build_broadcast_class_keyboard(get_all_classes(), lang)
+    classes = await db_call(get_all_classes)
+    kb = build_broadcast_class_keyboard(classes, lang)
     await callback.message.edit_text(t("send_class_ask", lang), parse_mode=ParseMode.HTML, reply_markup=kb)
     await state.set_state(Broadcast.waiting_class_code_zavuch)
     await callback.answer()
@@ -2148,10 +2257,10 @@ async def broadcast_zavuch_class_confirm(message: Message, state: FSMContext):
     if not message.text:
         return
     data = await state.get_data()
-    user = get_user(message.from_user.id)
+    user = await cached_get_user(message.from_user.id)
     lang = user["lang"] if user else "ru"
     class_code = data["broadcast_class"]
-    class_users = get_users_by_class(class_code)
+    class_users = await db_call(get_users_by_class, class_code)
     preview = message.text[:200] + ("..." if len(message.text) > 200 else "")
     await state.update_data(broadcast_text=message.text, broadcast_target="class")
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -2184,19 +2293,19 @@ async def broadcast_zavuch_class_confirm(message: Message, state: FSMContext):
 @router.callback_query(F.data == "broadcast_confirm")
 async def broadcast_execute(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     lang = user["lang"] if user else "ru"
     text = data.get("broadcast_text", "")
     target = data.get("broadcast_target", "all")
 
     if target == "all":
-        recipients = await asyncio.to_thread(get_all_users)
+        recipients = await db_call(get_all_users)
         template_key = "broadcast_admin"
         sender_name = data.get("broadcast_sender_name", "Администратор")
         format_args = lambda u_lang: {"name": sender_name, "text": text}
     else:
         class_code = data.get("broadcast_class", "")
-        recipients = await asyncio.to_thread(get_users_by_class, class_code)
+        recipients = await db_call(get_users_by_class, class_code)
         sender_name = data.get("broadcast_sender_name", "Учитель")
         template_key = "broadcast_teacher"
         format_args = lambda u_lang: {"name": sender_name, "text": text}
@@ -2227,7 +2336,7 @@ async def broadcast_execute(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "broadcast_cancel")
 async def broadcast_cancel(callback: CallbackQuery, state: FSMContext):
-    user = get_user(callback.from_user.id)
+    user = await cached_get_user(callback.from_user.id)
     lang = user["lang"] if user else "ru"
     kb_rows = [[InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu_profile")]]
     kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
@@ -2252,7 +2361,7 @@ async def broadcast_cancel(callback: CallbackQuery, state: FSMContext):
 @router.message(F.text.in_(ALL_MENU_BUTTONS))
 async def legacy_menu_fallback(message: Message, state: FSMContext):
     await state.clear()
-    user = get_user(message.from_user.id)
+    user = await cached_get_user(message.from_user.id)
     if not user:
         await message.answer("Введите /start", reply_markup=ReplyKeyboardRemove())
         return
@@ -2567,7 +2676,7 @@ async def easter_thanks(message: Message):
 
 @router.message(F.text.lower().in_({"привет", "салем", "хай", "hello", "hi", "сәлем"}))
 async def easter_hello(message: Message):
-    user = cached_get_user(message.from_user.id)
+    user = await cached_get_user(message.from_user.id)
     name = user["full_name"] if user else "друг"
     greetings = [
         f"👋 Привет, <b>{name}</b>! Как дела?",
@@ -2644,7 +2753,12 @@ def _next_school_day_idx(weekday: int) -> int:
     return 0 if weekday >= 5 else weekday + 1
 
 
-def _build_evening_tomorrow_text(user: dict, bell_mode: str, weekday: int) -> str:
+def _build_evening_tomorrow_text(
+    user: dict,
+    bell_mode: str,
+    weekday: int,
+    lessons: list[dict],
+) -> str:
     class_code = user.get("class_code", "")
     if not class_code:
         return ""
@@ -2652,7 +2766,6 @@ def _build_evening_tomorrow_text(user: dict, bell_mode: str, weekday: int) -> st
     lang = user.get("lang", "ru")
     tomorrow_idx = _next_school_day_idx(weekday)
     day_name = (DAY_NAMES_RU if lang == "ru" else DAY_NAMES_KK)[tomorrow_idx]
-    lessons = get_lessons(class_code, tomorrow_idx)
     if not lessons:
         return t("evening_tomorrow_no_lessons", lang).format(day_name=day_name)
 
@@ -2696,7 +2809,7 @@ async def schedule_notifier():
                 _sent_events.clear()
 
             weekday = now.weekday()
-            bell_mode = get_setting("bell_mode", "standard")
+            bell_mode = await db_call(get_setting, "bell_mode", "standard")
 
             # (shift_num, lesson_num, event_type, times, warning_offset)
             triggered_events: list[tuple[int, int, str, dict, int | None]] = []
@@ -2737,7 +2850,7 @@ async def schedule_notifier():
             if not triggered_events and not evening_digest_due:
                 continue
 
-            all_users = await asyncio.to_thread(get_all_users)
+            all_users = await db_call(get_all_users)
             if not all_users:
                 continue
 
@@ -2749,7 +2862,7 @@ async def schedule_notifier():
                 if user.get("class_code"):
                     users_with_class_ids.append(user["tg_id"])
 
-            notif_settings = await asyncio.to_thread(
+            notif_settings = await db_call(
                 get_user_settings_bulk,
                 users_with_class_ids,
                 [
@@ -2761,13 +2874,12 @@ async def schedule_notifier():
                 ],
             )
             aggressive_warning = (
-                get_setting("aggressive_warning", "off")
+                await db_call(get_setting, "aggressive_warning", "off")
                 if any(event_type == "warning" for _, _, event_type, _, _ in triggered_events)
                 else "off"
             )
 
-            # Оптимизация: кешируем уроки для каждого класса на эту итерацию
-            class_lessons_cache = {}
+            lesson_maps_cache: dict[tuple[str, int], dict[int, str]] = {}
 
             if triggered_events:
                 for shift_num, lesson_num, event_type, times, warning_offset in triggered_events:
@@ -2781,14 +2893,15 @@ async def schedule_notifier():
                         if not class_code:
                             continue
 
-                        # Получаем уроки класса
-                        if class_code not in class_lessons_cache:
-                            class_lessons_cache[class_code] = {
+                        lesson_cache_key = (class_code, weekday)
+                        if lesson_cache_key not in lesson_maps_cache:
+                            lessons = await db_call(get_lessons, class_code, weekday)
+                            lesson_maps_cache[lesson_cache_key] = {
                                 l["lesson_num"]: l["lesson_name"]
-                                for l in get_lessons(class_code, weekday)
+                                for l in lessons
                             }
 
-                        lessons_map = class_lessons_cache[class_code]
+                        lessons_map = lesson_maps_cache[lesson_cache_key]
 
                         # Если этого урока нет в расписании класса — НЕ уведомляем
                         if lesson_num not in lessons_map:
@@ -2881,7 +2994,19 @@ async def schedule_notifier():
                     if dedupe_key in _evening_digest_sent:
                         continue
 
-                    text = _build_evening_tomorrow_text(user, bell_mode, weekday)
+                    tomorrow_idx = _next_school_day_idx(weekday)
+                    lesson_cache_key = (class_code, tomorrow_idx)
+                    if lesson_cache_key not in lesson_maps_cache:
+                        lessons = await db_call(get_lessons, class_code, tomorrow_idx)
+                        lesson_maps_cache[lesson_cache_key] = {
+                            l["lesson_num"]: l["lesson_name"]
+                            for l in lessons
+                        }
+                    digest_lessons = [
+                        {"lesson_num": num, "lesson_name": name}
+                        for num, name in lesson_maps_cache[lesson_cache_key].items()
+                    ]
+                    text = _build_evening_tomorrow_text(user, bell_mode, weekday, digest_lessons)
                     if not text:
                         continue
 
@@ -2906,13 +3031,26 @@ async def live_schedule_updater():
 
         try:
             processed = 0
+            bell_mode = await db_call(get_setting, "bell_mode", "standard")
             for uid, view in list(_live_schedule_views.items()):
-                user = await asyncio.to_thread(get_user, uid)
+                user = await cached_get_user(uid)
                 if not user:
                     _live_schedule_views.pop(uid, None)
                     continue
 
-                text, kb, should_live_refresh = build_daily_schedule_view(user)
+                weekday = get_weekday_almaty()
+                class_code = user.get("class_code", "")
+                days_to_load = {0 if weekday >= 6 else weekday}
+                if weekday < 5:
+                    days_to_load.add(weekday + 1)
+                elif weekday == 5:
+                    days_to_load.add(0)
+                lessons_by_day = await asyncio.gather(*[
+                    db_call(get_lessons, class_code, day_idx)
+                    for day_idx in sorted(days_to_load)
+                ])
+                lessons_lookup = dict(zip(sorted(days_to_load), lessons_by_day))
+                text, kb, should_live_refresh = build_daily_schedule_view(user, bell_mode, lessons_lookup)
                 if not should_live_refresh:
                     _live_schedule_views.pop(uid, None)
                     continue
@@ -2962,7 +3100,7 @@ async def auto_backup_task():
         await asyncio.sleep(delay)
         
         try:
-            data = await asyncio.to_thread(get_full_backup)
+            data = await db_call(get_full_backup)
             
             def default_serializer(obj):
                 if hasattr(obj, 'isoformat'):
