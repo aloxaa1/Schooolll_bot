@@ -1,0 +1,12 @@
+aiogram
+requests
+python-dotenv
+pytz
+whatsapp-api-client-python
+PyMySQL
+
+fastapi
+uvicorn
+jinja2
+python-multipart
+cachetools==5.3.3
